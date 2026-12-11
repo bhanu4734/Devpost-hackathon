@@ -1,0 +1,190 @@
+# Project Resilience: AI-Powered Health Supply Chain for PHCs
+
+Project Resilience helps Primary Health Centres (PHCs) and District Medical Officers stop running out of essential medicines. It predicts stockouts from dispensing history, finds nearby PHCs that have surplus stock, and sends a cold-chain driver to move medicine between them. Deliveries are confirmed with an OTP.
+
+The repository has two apps:
+
+| Folder | What it is | Stack |
+| --- | --- | --- |
+| [`hackathonBackend/`](hackathonBackend/) | REST API, forecasting, federated learning, redistribution engine, **Relate graph** | Python, FastAPI, SQLAlchemy, SQLite/MySQL/Postgres, Flower, **Relate** |
+| [`Smart_Health/`](Smart_Health/) | Dispensing, command, transfers and analytics app | Flutter (Android, iOS, Web, Desktop) |
+
+---
+
+## Architecture
+
+```
+ ┌──────────────────────┐   HTTP/JSON    ┌──────────────────────────────────────────┐
+ │  Smart_Health        │ ─────────────▶ │  hackathonBackend (FastAPI, /api/*)      │
+ │  Flutter app         │                │                                          │
+ │  (PHC staff, DMO,    │                │  ┌────────────────┐   sync on startup    │
+ │   drivers)           │                │  │ SQL store      │ ───────────────────▶ │
+ └──────────────────────┘                │  │ resilience.db  │   + live edge update │
+                                         │  │ (source of     │                      │
+                                         │  │  truth)        │   ┌───────────────┐  │
+                                         │  └────────────────┘   │ Relate graph  │  │
+                                         │                       │ (:memory:)    │  │
+                                         │  forecasting/         │ Cypher        │  │
+                                         │  federated/           │ traversals    │  │
+                                         │  redistribution/      └───────────────┘  │
+                                         └──────────────────────────────────────────┘
+```
+
+---
+
+## How it uses Relate
+
+### Mode: **in memory**
+
+The backend runs [Relate](https://pypi.org/project/relate-db/) (`relate-db` in `requirements.txt`) as an embedded property graph that lives inside the API process. It is set up in
+[`hackathonBackend/app/graph/relate_store.py`](hackathonBackend/app/graph/relate_store.py):
+
+```python
+DEFAULT_RELATE_PATH = os.getenv("RELATE_DB_PATH", ":memory:")
+...
+self._conn = relate.connect(db_path)
+```
+
+**Why in-memory:** the SQL database stays the single source of truth. Every time the backend starts, it rebuilds the graph from SQL, so the graph can never drift out of sync with the data. We use the graph only for fast multi-hop "connected context" queries, such as which nearby PHC can donate stock and which driver can carry it. Because the graph can always be regenerated from SQL, it doesn't need its own store.
+
+### Persistent store
+
+| What | Where |
+| --- | --- |
+| Persistent data the graph is built from | [`hackathonBackend/resilience.db`](hackathonBackend/resilience.db) (SQLite: 73 PHCs, 33 districts, inventory, drivers, dispensing logs) |
+| Graph store code | [`hackathonBackend/app/graph/relate_store.py`](hackathonBackend/app/graph/relate_store.py) |
+| Startup sync | [`hackathonBackend/app/main.py`](hackathonBackend/app/main.py), in `on_startup()`, calls `relate_store.sync_from_sql(db)` |
+| Graph API endpoints | [`hackathonBackend/app/api/routes.py`](hackathonBackend/app/api/routes.py), section 14, under `/api/graph/*` |
+
+To keep the graph on disk instead, set `RELATE_DB_PATH` to a directory or file path. No code changes are needed.
+
+### Graph model
+
+`sync_from_sql()` builds this graph from the SQL tables:
+
+```
+(:District {id, name, state})
+(:PHC {id, name, mandal_name, latitude, longitude})
+(:Medicine {id, name, category, unit})
+(:Driver {id, name, vehicle_type, status, phone})
+
+(:PHC)-[:IN_DISTRICT]->(:District)
+(:PHC)-[:NEAR {distance_km}]->(:PHC)        // both directions, haversine ≤ 50 km (configurable)
+(:PHC)-[:STOCKS {current_stock, safety_threshold, avg_daily_consumption,
+                 days_remaining, risk_level}]->(:Medicine)   // risk: CRITICAL ≤3d, WARNING ≤7d, SAFE
+(:Driver)-[:SERVES]->(:District)
+```
+
+### How the graph stays current
+
+1. **On startup**, the graph is cleared and rebuilt from SQL (`MATCH (n) DETACH DELETE n`, then `MERGE` for every entity).
+2. **On every dispense** (`POST /api/phcs/{phc_id}/dispense-medicine`), the SQL row is updated first. Then `relate_store.update_stock_edge()` updates only the affected `[:STOCKS]` edge, recalculating `days_remaining` and `risk_level`.
+3. **On demand**, `POST /api/graph/sync?max_neighbor_km=50` rebuilds the whole graph. It can also rebuild with a different radius for `NEAR` edges.
+
+Relate connections are tied to one thread, so all graph work runs on a single dedicated worker thread (a `ThreadPoolExecutor` with `max_workers=1`). The connection is closed cleanly when the app exits.
+
+### What the graph answers
+
+| Endpoint | Graph query | Why a graph |
+| --- | --- | --- |
+| `GET /api/graph/redistribution-plan/{phc_id}?medicine_id=` | PHC with CRITICAL or WARNING stock → `NEAR` donor PHC with SAFE surplus of the same medicine → donor's `District` ← available `Driver` | One traversal finds the need, the donor, the distance and the transport |
+| `GET /api/graph/outbreak-impact/{phc_id}` | `(origin)-[:NEAR*1..2]->(neighbor)-[:STOCKS]->(m)` where stock is at risk | Variable-length hops show 1-hop and 2-hop spillover risk around an outbreak |
+| `POST /api/graph/ask` `{"question": "..."}` | Maps a plain-English question to a Cypher query: **drivers** for critical PHCs, **surplus/donor** matching, or a **critical stock** overview | Natural-language access to the connected data |
+| `GET /api/graph/stats` | Counts nodes by label and relationships by type | Checks that the graph was built |
+| `POST /api/graph/sync` | Full rebuild from SQL | Manual resync |
+
+Each response includes the Cypher query that was run, so the reasoning can be checked.
+
+Example redistribution query:
+
+```cypher
+MATCH (target:PHC {id: $pid})-[need:STOCKS]->(m:Medicine)
+WHERE need.risk_level IN ['CRITICAL', 'WARNING']
+OPTIONAL MATCH (target)-[near:NEAR]->(donor:PHC)-[sup:STOCKS]->(m)
+WHERE sup.risk_level = 'SAFE' AND sup.current_stock > sup.safety_threshold
+OPTIONAL MATCH (donor)-[:IN_DISTRICT]->(d:District)<-[:SERVES]-(drv:Driver)
+WHERE drv.status = 'available'
+RETURN m.name, donor.name, near.distance_km, sup.current_stock, drv.name
+ORDER BY near.distance_km ASC, sup.days_remaining DESC
+```
+
+### Trying it
+
+With the backend running:
+
+```bash
+curl http://localhost:8000/api/graph/stats
+curl http://localhost:8000/api/graph/redistribution-plan/PHC-D01-03
+curl http://localhost:8000/api/graph/outbreak-impact/PHC-D01-03
+curl -X POST http://localhost:8000/api/graph/ask -H "Content-Type: application/json" \
+     -d '{"question": "Which drivers can help critical PHCs?"}'
+```
+
+The startup log should show a line like `🕸️ Relate graph ready: {'districts': 33, 'phcs': 73, ...}`.
+
+---
+
+## Features
+
+- **Inventory and dispensing:** a live stock ledger for each PHC. Each dispense updates SQL and the Relate graph.
+- **Stockout forecasting:** forecasts stock from dispensing history (`app/forecasting/`).
+- **Federated learning:** PHCs train a shared model with Flower without sharing raw data (`app/federated/`). The global model is saved in `app/saved_models/`.
+- **Redistribution engine:** an optimizer that proposes PHC-to-PHC transfers (`app/redistribution/`), backed by the graph traversals above.
+- **Cold-chain logistics:** assigns drivers, confirms pickup, and verifies delivery with an OTP. Road distances come from OSRM (`app/sim/osrm_distance.py`).
+- **Outbreak simulation:** injects an outbreak and checks its impact on neighbouring PHCs.
+- **Bed capacity and patient rerouting:** recommends where to reroute patients between PHCs.
+- **Outbreak advisor:** the Gemini-backed endpoint `POST /api/gemini/outbreak-advisor`.
+- **Flutter app:** dispense, command, transfers and analytics screens, with layouts for mobile, tablet, web and desktop.
+
+---
+
+## Getting started
+
+### Backend
+
+```bash
+cd hackathonBackend
+python -m venv venv
+# Windows: venv\Scripts\activate    macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env      # optional; SQLite (resilience.db) is used by default
+uvicorn app.main:app --reload --port 8000
+```
+
+- Swagger docs: http://localhost:8000/docs
+- Database: `DATABASE_URL` (Postgres or MySQL) if set, otherwise MySQL from `MYSQL_*`, otherwise the bundled SQLite file `resilience.db`.
+- Optional: set `GEMINI_API_KEY` for the outbreak advisor and `RELATE_DB_PATH` to keep the graph on disk.
+- To re-seed the data, use the scripts in `app/sim/` (`seed_districts.py`, `seed_all_phcs.py`, `seed_inventory_all_phcs.py`, `import_drivers.py`).
+- Docker: `docker build -t resilience-api . && docker run -p 8000:8000 resilience-api`
+
+### Frontend
+
+```bash
+cd Smart_Health
+flutter pub get
+flutter run -d chrome        # or an Android/iOS device, windows, macos, linux
+```
+
+The API base URL is set in `Smart_Health/lib/services/api_service.dart` (default `http://localhost:8000/api`). For more on the app, see [`Smart_Health/README.md`](Smart_Health/README.md).
+
+---
+
+## Repository layout
+
+```
+hackathonBackend/
+  app/
+    main.py               FastAPI app; startup builds DB schema + Relate graph
+    api/routes.py         All /api endpoints (incl. /api/graph/*)
+    graph/relate_store.py Relate in-memory graph: sync, edge updates, Cypher queries
+    core/                 DB engine, SQLAlchemy schema, model persistence
+    forecasting/          Stockout model
+    federated/            Flower client/server + model
+    redistribution/       Transfer optimizer
+    sim/                  Seeders, mock data, OSRM distance
+    saved_models/         Saved federated model
+  resilience.db           SQLite data the Relate graph is built from
+  requirements.txt, Dockerfile, Procfile, app.yaml
+  VIDEO_DEMO_SCRIPT.md    Demo walkthrough
+Smart_Health/             Flutter app (lib/, android/, ios/, web/, ...)
+```
