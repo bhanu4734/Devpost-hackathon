@@ -9,6 +9,64 @@ The repository has two apps:
 | [`hackathonBackend/`](hackathonBackend/) | REST API, forecasting, federated learning, redistribution engine, **Relate graph** | Python, FastAPI, SQLAlchemy, SQLite/MySQL/Postgres, Flower, **Relate** |
 | [`Smart_Health/`](Smart_Health/) | Dispensing, command, transfers and analytics app | Flutter (Android, iOS, Web, Desktop) |
 
+### Live links
+
+| What | Link |
+| --- | --- |
+| Backend API (Render) | https://devpost-hackathon-3.onrender.com |
+| Interactive API docs (Swagger) | https://devpost-hackathon-3.onrender.com/docs |
+| Relate graph stats | https://devpost-hackathon-3.onrender.com/api/graph/stats |
+
+> The backend runs on Render's free tier and sleeps when idle. The first request can take 30–60 seconds while it wakes up.
+
+---
+
+## For judges: where we use Relate
+
+Relate is the **embedded graph database** inside our backend. It runs in **in-memory mode** and is rebuilt from `hackathonBackend/resilience.db` every time the API starts. We use it for supply-chain questions that need several hops, which would be awkward as SQL joins: *which nearby PHC has surplus of the medicine this PHC is short of, and which driver can carry it?*
+
+### See it live (no setup needed)
+
+| Try this | What it shows |
+| --- | --- |
+| [`/api/graph/stats`](https://devpost-hackathon-3.onrender.com/api/graph/stats) | The graph Relate built at startup: 75 PHC, 31 District, 6 Medicine and 1 Driver nodes; 740 `NEAR`, 120 `STOCKS`, 75 `IN_DISTRICT` and 1 `SERVES` relationships |
+| [`/api/graph/redistribution-plan/PHC-D01-03`](https://devpost-hackathon-3.onrender.com/api/graph/redistribution-plan/PHC-D01-03) | Medicines at risk at PHC-D01-03 → nearby donor PHCs with surplus → available driver, sorted by distance |
+| [`/api/graph/outbreak-impact/PHC-D01-01`](https://devpost-hackathon-3.onrender.com/api/graph/outbreak-impact/PHC-D01-01) | Neighbouring PHCs 1–2 hops away (`NEAR*1..2`) whose stock is at risk if an outbreak starts at PHC-D01-01 |
+| [Swagger → `POST /api/graph/ask`](https://devpost-hackathon-3.onrender.com/docs) | Ask in plain English, e.g. `{"question": "Which drivers can help critical PHCs?"}`, `"Which PHCs have surplus to redistribute?"` or `"Show critical stock"` |
+
+Every graph response includes the **Cypher query** Relate ran, so you can see the traversal behind each answer.
+
+On Render, the startup log shows:
+```
+🕸️ Relate graph ready: {'districts': 31, 'phcs': 75, 'medicines': 6, 'stock_edges': 120, 'near_edges': 740, 'drivers': 1}
+```
+
+### Where Relate is in the code
+
+| # | File | Line(s) | What happens |
+| --- | --- | --- | --- |
+| 1 | [`hackathonBackend/requirements.txt`](hackathonBackend/requirements.txt) | 16 | `relate-db>=1.5.0` is installed |
+| 2 | [`hackathonBackend/app/graph/relate_store.py`](hackathonBackend/app/graph/relate_store.py) | 15, 53 | `RELATE_DB_PATH` defaults to `":memory:"`; `relate.connect(db_path)` opens the embedded graph |
+| 3 | 〃 | 80 | `sync_from_sql()` builds District, PHC, Medicine and Driver nodes and `IN_DISTRICT`, `NEAR`, `STOCKS` and `SERVES` relationships from SQL |
+| 4 | 〃 | 188 | `update_stock_edge()` updates one `PHC-[:STOCKS]->Medicine` relationship after a dispense |
+| 5 | 〃 | 214 | `get_stats()` counts nodes and relationships |
+| 6 | 〃 | 224 | `get_redistribution_plan()`: need → nearby donor → available driver |
+| 7 | 〃 | 256 | `get_outbreak_impact()`: variable-length `NEAR*1..2` spillover traversal |
+| 8 | 〃 | 275 | `ask_graph()`: plain-English question → Cypher query |
+| 9 | [`hackathonBackend/app/main.py`](hackathonBackend/app/main.py) | 14, 30 | On startup, `relate_store.sync_from_sql(db)` builds the graph |
+| 10 | [`hackathonBackend/app/api/routes.py`](hackathonBackend/app/api/routes.py) | 449 | `POST /api/phcs/{phc_id}/dispense-medicine` updates SQL, then calls `relate_store.update_stock_edge()` |
+| 11 | 〃 | 1121–1162 | `/api/graph/sync`, `/stats`, `/redistribution-plan/{phc_id}`, `/outbreak-impact/{phc_id}`, `/ask` |
+
+### Relate mode at a glance
+
+| | |
+| --- | --- |
+| **Mode** | In memory (`:memory:`) |
+| **Persistent store** | [`hackathonBackend/resilience.db`](hackathonBackend/resilience.db). The graph is rebuilt from it on every startup. |
+| **Why** | SQL stays the only source of truth, so the graph never drifts from it. The graph is a fast layer for multi-hop queries and can always be regenerated. |
+
+For the full graph model and query details, see [How it uses Relate](#how-it-uses-relate) below.
+
 ---
 
 ## Architecture
@@ -51,7 +109,7 @@ self._conn = relate.connect(db_path)
 
 | What | Where |
 | --- | --- |
-| Persistent data the graph is built from | [`hackathonBackend/resilience.db`](hackathonBackend/resilience.db) (SQLite: 73 PHCs, 33 districts, inventory, drivers, dispensing logs) |
+| Persistent data the graph is built from | [`hackathonBackend/resilience.db`](hackathonBackend/resilience.db) (SQLite: 75 PHCs, 31 districts, 6 medicines, 120 inventory rows, 7,216 dispensing logs, drivers) |
 | Graph store code | [`hackathonBackend/app/graph/relate_store.py`](hackathonBackend/app/graph/relate_store.py) |
 | Startup sync | [`hackathonBackend/app/main.py`](hackathonBackend/app/main.py), in `on_startup()`, calls `relate_store.sync_from_sql(db)` |
 | Graph API endpoints | [`hackathonBackend/app/api/routes.py`](hackathonBackend/app/api/routes.py), section 14, under `/api/graph/*` |
@@ -120,7 +178,7 @@ curl -X POST http://localhost:8000/api/graph/ask -H "Content-Type: application/j
      -d '{"question": "Which drivers can help critical PHCs?"}'
 ```
 
-The startup log should show a line like `🕸️ Relate graph ready: {'districts': 33, 'phcs': 73, ...}`.
+The startup log should show a line like `🕸️ Relate graph ready: {'districts': 31, 'phcs': 75, ...}`.
 
 ---
 
