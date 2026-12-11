@@ -10,4 +10,5 @@ fi
 export PATH="$PATH:`pwd`/flutter/bin"
 flutter config --no-analytics
 flutter doctor
-flutter build web --release
+echo "Using API_BASE_URL=${API_BASE_URL:-http://localhost:8000/api}"
+flutter build web --release --dart-define=API_BASE_URL="${API_BASE_URL:-http://localhost:8000/api}"

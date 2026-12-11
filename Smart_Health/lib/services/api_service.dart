@@ -3,7 +3,11 @@ import 'package:http/http.dart' as http;
 
 class ApiService {
   // Configurable API base URL for Production & Local Development (Google Cloud Run)
-  static String baseUrl = 'http://localhost:8000/api';
+  // Set at build time: flutter build web --dart-define=API_BASE_URL=https://your-backend/api
+  static String baseUrl = const String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://localhost:8000/api',
+  );
   // Production: 'https://project-resilience-api.onrender.com/api'
 
   // 1. Fetch All PHCs
