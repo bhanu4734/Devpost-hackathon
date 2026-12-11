@@ -2,6 +2,13 @@
 
 Project Resilience helps Primary Health Centres (PHCs) and District Medical Officers stop running out of essential medicines. It predicts stockouts from dispensing history, finds nearby PHCs that have surplus stock, and sends a cold-chain driver to move medicine between them. Deliveries are confirmed with an OTP.
 
+
+Login details of admin , manager and driver accounts : 
+
+District Admin :  bhanu@gmail.com/123456
+Facility Stock manager : prasad@gmail.com/123456
+Driver : manu@gmail.com/123456
+
 The repository has two apps:
 
 | Folder | What it is | Stack |
